@@ -206,10 +206,11 @@ const UI = {
 };
 
 /* ---------- Linux VM ---------- */
+// [name, bytes, places to download it from, chunks in image/offline/ for pages opened as a local file]
 const FILES = [
-  ['v86.wasm', 1994187],
-  ['image/kernel.zip', 7778727],     // BIOS + kernel
-  ['image/rootfs.zip', 24486255]    // Alpine root filesystem
+  ['v86.wasm', 1994187, ['v86.wasm'], 1],
+  ['kernel.zip', 7778727, ['image/kernel.zip', '/_blob/7a1b6d77cbe6ebab46084674adc91979'], 2],   // BIOS + kernel
+  ['rootfs.zip', 24486255, ['image/rootfs.zip', '/_blob/c332323d1efabdbe7b2f224ca51b14ff'], 6]   // Alpine root filesystem
 ];
 const TOTAL = FILES.reduce((s, f) => s + f[1], 0);
 const MB = n => (n / 1048576).toFixed(1);
@@ -245,13 +246,34 @@ function withInit(initrd, text) {
   let o = initrd.byteLength; for (const u of parts) { out.set(u, o); o += u.length; }
   return out.buffer;
 }
-async function getFile(name, onBytes) {
-  const r = await fetch(name);
-  if (!r.ok) throw new Error('Could not download ' + (name.includes('blob') ? 'the Linux image' : name) + ' (HTTP ' + r.status + ')');
-  const reader = r.body.getReader(), parts = []; let got = 0;
-  for (;;) { const { done, value } = await reader.read(); if (done) break; parts.push(value); got += value.length; onBytes(value.length); }
-  const out = new Uint8Array(got); let o = 0; for (const p of parts) { out.set(p, o); o += p.length; }
-  return out.buffer;
+const join = parts => { const n = parts.reduce((s, p) => s + p.length, 0), out = new Uint8Array(n); let o = 0; for (const p of parts) { out.set(p, o); o += p.length; } return out.buffer; };
+// Pages opened as a local file (file://) can't use fetch, but can load scripts: the data ships as base64 chunks too.
+const loadScript = src => new Promise((ok, bad) => { const s = document.createElement('script'); s.src = src; s.onload = () => { s.remove(); ok(); }; s.onerror = () => { s.remove(); bad(new Error('missing ' + src)); }; document.head.appendChild(s); });
+async function getOffline(name, chunks, onBytes) {
+  const parts = [];
+  for (let i = 0; i < chunks; i++) {
+    const key = name + '.' + i;
+    await loadScript('image/offline/' + key + '.js');
+    const b64 = (window.LINUX_DATA || {})[key]; delete window.LINUX_DATA[key];
+    const bin = atob(b64), u = new Uint8Array(bin.length);
+    for (let j = 0; j < bin.length; j++) u[j] = bin.charCodeAt(j);
+    parts.push(u); onBytes(u.length);
+  }
+  return join(parts);
+}
+async function getFile([name, size, urls, chunks], onBytes) {
+  if (location.protocol === 'file:') return getOffline(name, chunks, onBytes);
+  let why = '';
+  for (const url of urls) {
+    try {
+      const r = await fetch(url);
+      if (!r.ok) { why = 'HTTP ' + r.status; continue; }
+      const reader = r.body.getReader(), parts = [];
+      for (;;) { const { done, value } = await reader.read(); if (done) break; parts.push(value); onBytes(value.length); }
+      return join(parts);
+    } catch (e) { why = e.message; }
+  }
+  throw new Error('Couldn\u2019t download ' + name + ' (' + why + '). Check your internet connection and reload the page.');
 }
 
 /* terminal: one xterm shared by the Terminal window */
@@ -300,7 +322,7 @@ function startVM() {
   L.live = false; L.helper = false; R.buf = []; R.waiter = null; let tail = '';
   const d = termOpened && fit.proposeDimensions() || { cols: 90, rows: 28 };
   L.emu = new V86({
-    wasm_path: L.wasmUrl, memory_size: 384 * 1048576, vga_memory_size: 2 * 1048576,
+    wasm_fn: env => WebAssembly.instantiate(wasm, env).then(r => r.instance.exports), memory_size: 384 * 1048576, vga_memory_size: 2 * 1048576,
     bios: { buffer: k['seabios.bin'].slice(0) }, vga_bios: { buffer: k['vgabios.bin'].slice(0) },
     bzimage: { buffer: k['bzimage.bin'].slice(0) }, initrd: { buffer: withInit(rfs['initrd.bin'], $('initsh').textContent) },
     cmdline: 'console=ttyS0,115200 loglevel=6 rdinit=/init panic=-1 acpi=off pci=nomsi tcols=' + d.cols + ' trows=' + d.rows,
@@ -319,9 +341,8 @@ function startVM() {
 async function bootLinux() {
   try {
     const tick = n => { L.got += n; L.pct = Math.min(100, L.got / TOTAL * 100); emitL(); };
-    const raw = await Promise.all(FILES.map(([n]) => getFile(n, tick)));
+    const raw = await Promise.all(FILES.map(f => getFile(f, tick)));
     L.state = 'unpack'; emitL();
-    L.wasmUrl = URL.createObjectURL(new Blob([raw[0]], { type: 'application/wasm' }));
     L.bufs = [raw[0], await unzip(raw[1]), await unzip(raw[2])];
     if (!L.bufs[2]['initrd.bin'] || !L.bufs[1]['bzimage.bin']) throw new Error('The Linux image is incomplete');
     startVM();
