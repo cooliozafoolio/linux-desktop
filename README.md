@@ -7,7 +7,7 @@ Alpine Linux 3.21 (kernel 6.12, 32-bit) runs on [v86](https://github.com/copy/v8
 ## What's on the desktop
 
 - **Terminal**: a real Bash shell. You are root, and Python 3, Git, `vi` and ripgrep are installed.
-- **Files**: browse the Linux file system and create or delete files and folders.
+- **Files**: browse the Linux file system, create or delete files and folders, upload files from your computer (button or drag and drop), extract `.zip` files with a double-click, and download files back out.
 - **Notepad**: open and save text files inside Linux. It can also run `.py` files with Python.
 - **Calculator**
 - **This PC**: system info and a Restart Linux button.
@@ -35,6 +35,7 @@ The first visit downloads about 33 MB. Boot takes about 10–20 seconds on a fas
 
 - `index.html` contains everything: the desktop, the window manager, the apps and the Linux startup script (`<script id="initsh">`). At boot the page packs that script into the initramfs as `/init`.
 - `image/kernel.zip` holds the BIOS files and the kernel. `image/rootfs.zip` holds an uncompressed initramfs, so the browser unzips it natively and the emulated CPU doesn't have to. This makes boot about 4× faster.
+- `~/Downloads` is a virtio 9p shared folder, so uploads and downloads are near-instant. Files elsewhere are copied through it.
 - The Terminal is on the first serial port. A hidden shell on the second serial port runs commands for Files, Notepad and This PC.
 - `image/offline/` has the same files as base64 script chunks. When the page is opened as a local file, browsers block `fetch()`, but scripts still load.
 - `tools/build-image.sh` rebuilds the two zips, and `tools/make-offline.py` regenerates `image/offline/` from them.
