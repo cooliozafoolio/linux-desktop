@@ -147,7 +147,10 @@ export HOME=/root TERM=xterm-256color
 export PS1='\[\e[1;32m\]\u@\h\[\e[0m\]:\[\e[1;34m\]\w\[\e[0m\]\$ '
 cd ~
 P
-mkdir -p /root/Documents /root/Desktop
+mkdir -p /root/Documents /root/Desktop /root/Downloads
+# ~/Downloads is a shared folder (virtio 9p) the page can write to directly: fast uploads and downloads.
+for m in netfs 9pnet 9pnet_virtio 9p; do [ -f /usr/local/lib/v86-modules/$m.ko ] && insmod /usr/local/lib/v86-modules/$m.ko 2>/dev/null; done
+mount -t 9p -o trans=virtio,version=9p2000.L,cache=none,access=client host9p /root/Downloads 2>/dev/null
 cat > /root/Documents/welcome.txt <<'W'
 Welcome to your Linux desktop!
 
@@ -291,7 +294,8 @@ function onHelperByte(b) {
   R.buf.push(b);
   if (!L.helper) {
     const s = String.fromCharCode(...R.buf.slice(-20));
-    if (s.includes('__HELPER_READY__')) { R.buf = []; L.helper = true; emitL(); }
+    if (s.includes('__HELPER_READY__')) { R.buf = []; L.helper = true; emitL();
+      rpc('grep -q " /root/Downloads 9p" /proc/mounts').then(r => { L.share = r.code === 0; }, () => {}); }
     return;
   }
   if (R.waiter && b === 10) R.waiter();
@@ -326,7 +330,7 @@ function startVM() {
     bios: { buffer: k['seabios.bin'].slice(0) }, vga_bios: { buffer: k['vgabios.bin'].slice(0) },
     bzimage: { buffer: k['bzimage.bin'].slice(0) }, initrd: { buffer: withInit(rfs['initrd.bin'], $('initsh').textContent) },
     cmdline: 'console=ttyS0,115200 loglevel=6 rdinit=/init panic=-1 acpi=off pci=nomsi tcols=' + d.cols + ' trows=' + d.rows,
-    uart1: true, autostart: true, disable_keyboard: true, disable_mouse: true, disable_speaker: true
+    filesystem: {}, uart1: true, autostart: true, disable_keyboard: true, disable_mouse: true, disable_speaker: true
   });
   L.emu.add_listener('serial0-output-byte', b => {
     pend.push(b);
@@ -350,7 +354,7 @@ async function bootLinux() {
 }
 async function restartLinux() {
   if (!L.emu) return;
-  const old = L.emu; L.emu = null; L.state = 'booting'; L.helper = false; emitL();
+  const old = L.emu; L.emu = null; L.state = 'booting'; L.helper = false; L.share = false; emitL();
   try { await old.destroy(); } catch (e) {}
   pend = []; term.reset(); startVM();
 }
@@ -479,14 +483,18 @@ const APPS = {
     setTimeout(() => term.focus(), 50);
     return w;
   }},
-  files: { name: 'Files', icon: 'files', blurb: 'Browse the Linux file system', open(start) {
+  files: { name: 'Files', icon: 'files', blurb: 'Browse, upload and unzip files', open(start) {
     const body = document.createElement('div');
-    body.innerHTML = '<div class="tool"><button class="btn up">Up</button><input class="path" aria-label="Folder path"><button class="btn rf">Refresh</button><button class="btn nf">New folder</button><button class="btn nt">New file</button><button class="btn del" disabled>Delete</button></div><div class="out"></div>';
+    body.innerHTML = '<div class="tool"><button class="btn up">Up</button><input class="path" aria-label="Folder path"><button class="btn rf">Refresh</button><button class="btn nf">New folder</button><button class="btn nt">New file</button><button class="btn del" disabled>Delete</button><button class="btn ul">Upload\u2026</button><button class="btn ex" disabled>Extract zip</button><button class="btn dl" disabled>Download</button><input type="file" multiple hidden></div><div class="out"></div><div class="stat fst" style="position:sticky;bottom:0;background:var(--win)">Tip: drop files from your computer here to upload them. Double-click a .zip to extract it.</div>';
     const w = makeWin(this, 'Files', body, { w: 640, h: 460 });
     const out = body.querySelector('.out'), path = body.querySelector('.path'), del = body.querySelector('.del');
-    let cwd = start || '/root', sel = null, armed = false;
+    const exB = body.querySelector('.ex'), dlB = body.querySelector('.dl'), fin = body.querySelector('input[type=file]'), fst = body.querySelector('.fst');
+    const say = t => fst.textContent = t;
+    let cwd = start || '/root', sel = null, selT = '', armed = false, busy = false;
     const join = n => (cwd === '/' ? '' : cwd) + '/' + n;
-    const setSel = (tr, name) => { body.querySelectorAll('tr.sel').forEach(r => r.classList.remove('sel')); sel = name; if (tr) tr.classList.add('sel'); del.disabled = !name; armed = false; del.textContent = 'Delete'; del.classList.remove('warn'); };
+    const isZip = n => /\.zip$/i.test(n || '');
+    const setSel = (tr, name, type) => { body.querySelectorAll('tr.sel').forEach(r => r.classList.remove('sel')); sel = name; selT = type || ''; if (tr) tr.classList.add('sel'); del.disabled = !name; armed = false; del.textContent = 'Delete'; del.classList.remove('warn');
+      const file = selT.includes('regular'); exB.disabled = !(file && isZip(name)); dlB.disabled = !file; };
     async function load(dir) {
       out.innerHTML = '<div class="note"></div>'; out.firstChild.textContent = L.helper ? 'Loading…' : 'Waiting for Linux to finish starting…';
       await waitHelper();
@@ -503,8 +511,8 @@ const APPS = {
           items.map((it, i) => '<tr class="row" data-i="' + i + '"><td><span class="nm">' + (it.type === 'directory' ? ICON.dir : it.type === 'symbolic link' ? ICON.link : ICON.file) + '<span>' + esc(it.name) + '</span></span></td><td>' + esc(kind(it.type)) + '</td><td class="n">' + esc(size(it.type, it.size)) + '</td></tr>').join('') + '</tbody></table>';
         out.querySelectorAll('tr.row').forEach(tr => {
           const it = items[tr.dataset.i];
-          const go = () => it.type.includes('regular') ? openApp('notes', join(it.name)) : load(join(it.name));
-          tr.onclick = e => { if (e.pointerType === 'touch' || e.detail === 2) go(); else setSel(tr, it.name); };
+          const go = () => !it.type.includes('regular') ? load(join(it.name)) : isZip(it.name) ? extract(it.name) : it.size > 2097152 ? say(it.name + ' is too big for Notepad \u2014 use Download or the Terminal.') : openApp('notes', join(it.name));
+          tr.onclick = e => { if (e.pointerType === 'touch' || e.detail === 2) go(); else setSel(tr, it.name, it.type); };
           tr.ondblclick = go;
         });
       } catch (e) { out.innerHTML = '<div class="note"></div>'; out.firstChild.textContent = e.message; path.value = cwd; }
@@ -519,6 +527,69 @@ const APPS = {
       if (!armed) { armed = true; del.textContent = 'Delete “' + sel + '”?'; del.classList.add('warn'); return; }
       const r = await rpc('rm -rf -- ' + q(join(sel))); if (r.code) alertIn(w, r.out); load(cwd);
     };
+    // Upload: files from the computer are sent into Linux in base64 chunks over the helper port.
+    async function upload(list) {
+      if (busy || !list.length) return; busy = true; await waitHelper();
+      try {
+        for (const f of list) {
+          if (f.size > 100 * 1048576) { say(f.name + ' is over 100 MB \u2014 too big for this emulator.'); continue; }
+          const safe = f.name.replace(/\//g, '_'), dest = join(safe), u = new Uint8Array(await f.arrayBuffer());
+          let r = { code: 0, out: '' };
+          if (L.share) {
+            // Write into the shared folder instantly, then move it here if this isn't ~/Downloads.
+            say('Uploading ' + f.name + '\u2026');
+            await L.emu.create_file('/' + safe, u);
+            if (cwd !== '/root/Downloads') { say('Copying ' + f.name + ' into ' + cwd + '\u2026'); r = await rpc('mv -f -- ' + q('/root/Downloads/' + safe) + ' ' + q(dest)); }
+          } else {
+            const STEP = 49152; r = await rpc(': > ' + q(dest));
+            for (let i = 0; !r.code && i < u.length; i += STEP) {
+              let b = ''; const c = u.subarray(i, i + STEP); for (let j = 0; j < c.length; j += 0x8000) b += String.fromCharCode(...c.subarray(j, j + 0x8000));
+              say('Uploading ' + f.name + ' \u2014 ' + Math.round(i / u.length * 100) + '%');
+              r = await rpc("echo '" + btoa(b) + "' | base64 -d >> " + q(dest));
+            }
+          }
+          if (r.code) throw new Error(r.out.trim() || 'Upload failed');
+          say('Uploaded ' + f.name + ' to ' + cwd + (isZip(f.name) ? ' \u2014 double-click it to extract.' : ''));
+        }
+      } catch (e) { say('Upload failed: ' + e.message); }
+      busy = false; load(cwd);
+    }
+    async function extract(name) {
+      if (busy) return; busy = true;
+      const dest = join(name.replace(/\.zip$/i, ''));
+      say('Extracting ' + name + '\u2026');
+      const r = await rpc('mkdir -p ' + q(dest) + ' && unzip -o -q ' + q(join(name)) + ' -d ' + q(dest)).catch(e => ({ code: 1, out: e.message }));
+      busy = false;
+      if (r.code) { say('Couldn\u2019t extract ' + name + ': ' + r.out.trim().split('\n').pop()); load(cwd); return; }
+      say('Extracted to ' + dest); load(dest);
+    }
+    async function download(name) {
+      if (busy) return; busy = true; say('Preparing ' + name + '\u2026');
+      try {
+        let u;
+        if (L.share) {
+          const inShare = cwd === '/root/Downloads';
+          if (!inShare) { const c = await rpc('cp -f -- ' + q(join(name)) + ' /root/Downloads/.download-tmp'); if (c.code) throw new Error(c.out.trim()); }
+          u = await L.emu.read_file(inShare ? '/' + name : '/.download-tmp');
+          if (!inShare) rpc('rm -f /root/Downloads/.download-tmp').catch(() => {});
+        } else {
+          const r = await rpc('base64 < ' + q(join(name)));
+          if (r.code) throw new Error(r.out.trim());
+          const bin = atob(r.out.replace(/\s+/g, '')); u = new Uint8Array(bin.length); for (let i = 0; i < bin.length; i++) u[i] = bin.charCodeAt(i);
+        }
+        const a = document.createElement('a'); a.href = URL.createObjectURL(new Blob([u])); a.download = name; document.body.appendChild(a); a.click(); a.remove();
+        setTimeout(() => URL.revokeObjectURL(a.href), 30000);
+        say('Downloading ' + name + '. If nothing appears, this view blocks downloads \u2014 use the GitHub Pages version or the local file.');
+      } catch (e) { say('Couldn\u2019t download: ' + e.message); }
+      busy = false;
+    }
+    body.querySelector('.ul').onclick = () => fin.click();
+    fin.onchange = () => { upload([...fin.files]); fin.value = ''; };
+    exB.onclick = () => sel && extract(sel);
+    dlB.onclick = () => sel && download(sel);
+    body.addEventListener('dragover', e => { e.preventDefault(); body.style.outline = '3px dashed var(--acc)'; body.style.outlineOffset = '-6px'; });
+    body.addEventListener('dragleave', e => { if (e.target === body || !body.contains(e.relatedTarget)) body.style.outline = ''; });
+    body.addEventListener('drop', e => { e.preventDefault(); body.style.outline = ''; upload([...e.dataTransfer.files]); });
     load(cwd); return w;
   }},
   notes: { name: 'Notepad', icon: 'notes', blurb: 'Edit text files in Linux', open(file) {
